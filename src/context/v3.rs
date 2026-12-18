@@ -53,10 +53,37 @@ impl Rv32imCircuitV3 for circuit::v3_1::CircuitImpl {
     const HAS_TOTAL_CYCLES: bool = true;
 }
 
-/// Recursion circuits verified by [V3].
-pub trait RecursionCircuitV3: CircuitCoreDefV3 + CircuitInfo {}
+impl Rv32imCircuitV3 for circuit::v3_2::CircuitImpl {
+    const SEAL_VERSION: u32 = 3;
+    const HAS_TOTAL_CYCLES: bool = true;
+}
 
-impl<T: CircuitCoreDefV3 + CircuitInfo> RecursionCircuitV3 for T {}
+/// Version specific properties of the recursion circuits verified by [V3].
+pub trait RecursionCircuitV3: CircuitCoreDefV3 + CircuitInfo {
+    /// When set, the po2 of every recursion seal must be equal to this value: every recursion
+    /// program runs with a trace of exactly `2^RECURSION_PO2` rows, and a control ID commits to
+    /// the code of a program at that size (risc0 `3.2.0`).
+    const RECURSION_PO2: Option<u32>;
+    /// When set, every control inclusion proof must have exactly this number of digests: without
+    /// this check a shorter proof could present an internal node of the allowed control IDs tree
+    /// as a leaf, and a longer one a value hashing up to a leaf (risc0 `3.2.0`).
+    const CONTROL_MERKLE_DEPTH: Option<usize>;
+}
+
+impl RecursionCircuitV3 for circuit::v3_0::recursive::CircuitImpl {
+    const RECURSION_PO2: Option<u32> = None;
+    const CONTROL_MERKLE_DEPTH: Option<usize> = None;
+}
+
+impl RecursionCircuitV3 for circuit::v3_1::recursive::CircuitImpl {
+    const RECURSION_PO2: Option<u32> = None;
+    const CONTROL_MERKLE_DEPTH: Option<usize> = None;
+}
+
+impl RecursionCircuitV3 for circuit::v3_2::recursive::CircuitImpl {
+    const RECURSION_PO2: Option<u32> = Some(18);
+    const CONTROL_MERKLE_DEPTH: Option<usize> = Some(8);
+}
 
 impl<SC: Rv32imCircuitV3, RC: RecursionCircuitV3> VerifierContext for V3<SC, RC> {
     type HashSuite = HashSuiteV3;
@@ -152,9 +179,11 @@ impl<SC: Rv32imCircuitV3, RC: RecursionCircuitV3> VerifierContext for V3<SC, RC>
             .suite(hashfn)
             .ok_or(VerificationError::InvalidHashSuite)?;
 
-        let check_code = |_,
+        let check_code = |po2: u32,
                           control_id: &risc0_zkp_v3::core::digest::Digest|
          -> Result<(), risc0_zkp_v3::verify::VerificationError> {
+            check_recursion_po2::<RC>(po2)?;
+            check_control_merkle_depth::<RC>(control_inclusion_proof, control_id)?;
             let control_id_v1 = bytemuck::checked::cast_ref(control_id);
             control_inclusion_proof
                 .verify(control_id_v1, &params.control_root, &HashFnWrapper { inner: suite.hashfn.as_ref() })
@@ -224,6 +253,40 @@ fn check_total_cycles<SC: Rv32imCircuitV3>(
         return Err(VerificationErrorV3::InvalidProof);
     }
     Ok(())
+}
+
+/// Check the po2 of a recursion seal, if the recursion circuit requires a fixed one.
+fn check_recursion_po2<RC: RecursionCircuitV3>(
+    po2: u32,
+) -> Result<(), risc0_zkp_v3::verify::VerificationError> {
+    match RC::RECURSION_PO2 {
+        Some(expected) if po2 != expected => {
+            log::debug!("succinct receipt seal has po2 {po2}, expected {expected}");
+            Err(risc0_zkp_v3::verify::VerificationError::InvalidProof)
+        }
+        _ => Ok(()),
+    }
+}
+
+/// Check the depth of a control inclusion proof, if the recursion circuit requires a fixed one.
+fn check_control_merkle_depth<RC: RecursionCircuitV3>(
+    control_inclusion_proof: &MerkleProof,
+    control_id: &risc0_zkp_v3::core::digest::Digest,
+) -> Result<(), risc0_zkp_v3::verify::VerificationError> {
+    match RC::CONTROL_MERKLE_DEPTH {
+        Some(expected) if control_inclusion_proof.digests.len() != expected => {
+            log::debug!(
+                "control inclusion proof has {} digests, expected {expected}",
+                control_inclusion_proof.digests.len()
+            );
+            Err(
+                risc0_zkp_v3::verify::VerificationError::ControlVerificationError {
+                    control_id: *control_id,
+                },
+            )
+        }
+        _ => Ok(()),
+    }
 }
 
 /// Offsets of the rv32im (v2 circuit) global registers in the segment seal outputs. They are
@@ -548,6 +611,16 @@ impl V3<circuit::v3_1::CircuitImpl, circuit::v3_1::recursive::CircuitImpl> {
     }
 }
 
+impl V3<circuit::v3_2::CircuitImpl, circuit::v3_2::recursive::CircuitImpl> {
+    /// Create an empty [V3] for any risc0 proof generate for any `3.2.x` vm version.
+    pub fn v3_2() -> Self {
+        Self::empty(&circuit::v3_2::CIRCUIT, &circuit::v3_2::recursive::CIRCUIT)
+            .with_suites(Self::default_hash_suites())
+            .with_segment_verifier_parameters(SegmentReceiptVerifierParameters::v3_2())
+            .with_succinct_verifier_parameters(SuccinctReceiptVerifierParameters::v3_2())
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -641,6 +714,71 @@ mod tests {
         assert_eq!(
             Err(VerificationError::InvalidProof),
             decode_from_seal::<circuit::v3_1::CircuitImpl>(&seal).map(|_| ())
+        );
+    }
+
+    #[test]
+    fn v3_2_requires_recursion_po2() {
+        type RC = circuit::v3_2::recursive::CircuitImpl;
+        assert_eq!(Ok(()), check_recursion_po2::<RC>(18));
+        for po2 in [0, 14, 17, 19, 22, u32::MAX] {
+            assert_eq!(
+                Err(VerificationErrorV3::InvalidProof),
+                check_recursion_po2::<RC>(po2),
+                "po2 = {po2}"
+            );
+        }
+    }
+
+    #[test]
+    fn v3_2_requires_control_merkle_depth() {
+        type RC = circuit::v3_2::recursive::CircuitImpl;
+        let control_id = risc0_zkp_v3::core::digest::Digest::new([1; 8]);
+        let proof = |len: usize| MerkleProof {
+            index: 0,
+            digests: alloc::vec![Digest::ZERO; len],
+        };
+        assert_eq!(
+            Ok(()),
+            check_control_merkle_depth::<RC>(&proof(8), &control_id)
+        );
+        for len in [0, 1, 7, 9, 16] {
+            assert_eq!(
+                Err(VerificationErrorV3::ControlVerificationError { control_id }),
+                check_control_merkle_depth::<RC>(&proof(len), &control_id),
+                "len = {len}"
+            );
+        }
+    }
+
+    #[test]
+    fn v3_0_and_v3_1_do_not_check_recursion_po2_and_control_merkle_depth() {
+        let control_id = risc0_zkp_v3::core::digest::Digest::new([1; 8]);
+        let proof = MerkleProof {
+            index: 0,
+            digests: alloc::vec![Digest::ZERO; 3],
+        };
+        assert_eq!(
+            Ok(()),
+            check_recursion_po2::<circuit::v3_0::recursive::CircuitImpl>(20)
+        );
+        assert_eq!(
+            Ok(()),
+            check_recursion_po2::<circuit::v3_1::recursive::CircuitImpl>(20)
+        );
+        assert_eq!(
+            Ok(()),
+            check_control_merkle_depth::<circuit::v3_0::recursive::CircuitImpl>(
+                &proof,
+                &control_id
+            )
+        );
+        assert_eq!(
+            Ok(()),
+            check_control_merkle_depth::<circuit::v3_1::recursive::CircuitImpl>(
+                &proof,
+                &control_id
+            )
         );
     }
 }
