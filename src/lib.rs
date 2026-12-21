@@ -98,3 +98,13 @@ pub fn v2_3() -> impl Verifier {
 pub fn v3_0() -> impl Verifier {
     context::v3::V3::v3_0()
 }
+
+/// Returns a `Verifier` for the specified RISC Zero prover 3.1 version.
+pub fn v3_1() -> impl Verifier {
+    context::v3::V3::v3_1()
+}
+
+/// Returns a `Verifier` for the specified RISC Zero prover 3.2 version.
+pub fn v3_2() -> impl Verifier {
+    context::v3::V3::v3_2()
+}
